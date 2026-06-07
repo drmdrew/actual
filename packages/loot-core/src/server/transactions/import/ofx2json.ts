@@ -29,6 +29,51 @@ function sgml2Xml(sgml) {
     .replace(/<\/<added>(\w+?)>(<\/\1>)?/g, '</$1>'); // Remove duplicate end-tags
 }
 
+// Some banks export statement wrappers (STMTTRNRS/CCSTMTTRNRS) whose open
+// and close tags don't agree with each other or with the type of statement
+// (STMTRS/CCSTMTRS) they actually contain, e.g. <STMTTRNRS> ... <CCSTMTRS>
+// ... </CCSTMTRS> ... </CCSTMTTRNRS>. That mismatch makes both the XML and
+// SGML->XML parsers below fail with "Unexpected close tag", so normalize
+// each wrapper's open/close tags to match the statement type found inside it
+// before attempting to parse. STMTTRNRS/CCSTMTTRNRS are never nested within
+// each other, so the next wrapper close tag always belongs to the current one.
+function fixMismatchedStatementWrapperTags(content) {
+  const openTagRe = /<(STMTTRNRS|CCSTMTTRNRS)>/g;
+  const closeTagRe = /<\/(?:STMTTRNRS|CCSTMTTRNRS)>/;
+
+  let result = '';
+  let cursor = 0;
+  let match;
+
+  while ((match = openTagRe.exec(content))) {
+    const openName = match[1];
+    const bodyStart = match.index + match[0].length;
+
+    const closeMatch = closeTagRe.exec(content.slice(bodyStart));
+    if (!closeMatch) break;
+
+    const bodyEnd = bodyStart + closeMatch.index;
+    const closeEnd = bodyEnd + closeMatch[0].length;
+    const body = content.slice(bodyStart, bodyEnd);
+
+    const correctName = /<CCSTMTRS>/.test(body)
+      ? 'CCSTMTTRNRS'
+      : /<STMTRS>/.test(body)
+        ? 'STMTTRNRS'
+        : openName;
+
+    if (correctName !== openName) {
+      result += content.slice(cursor, match.index);
+      result += `<${correctName}>${body}</${correctName}>`;
+      cursor = closeEnd;
+    }
+
+    openTagRe.lastIndex = closeEnd;
+  }
+
+  return result + content.slice(cursor);
+}
+
 export function html2Plain(value) {
   return value
     ?.replace(/&lt;/g, '<') // lessthan
@@ -47,13 +92,10 @@ async function parseXml(content) {
 
 function getStmtTrn(data) {
   const ofx = data?.['OFX'];
-  if (ofx?.['CREDITCARDMSGSRSV1'] != null) {
-    return getCcStmtTrn(ofx);
-  } else if (ofx?.['INVSTMTMSGSRSV1'] != null) {
-    return getInvStmtTrn(ofx);
-  } else {
-    return getBankStmtTrn(ofx);
-  }
+  // Some banks export combined files containing more than one message set
+  // (e.g. chequing/savings accounts alongside credit cards), so collect
+  // transactions from every message set that's present rather than just one.
+  return [...getBankStmtTrn(ofx), ...getCcStmtTrn(ofx), ...getInvStmtTrn(ofx)];
 }
 
 function getBankStmtTrn(ofx) {
@@ -138,7 +180,7 @@ export async function ofx2json(ofx: string): Promise<OFXParseResult> {
   });
 
   // make the SGML and the XML
-  const content = `<OFX>${contents[1]}`;
+  const content = fixMismatchedStatementWrapperTags(`<OFX>${contents[1]}`);
 
   // Parse the XML/SGML portion of the file into an object
   // Try as XML first, and if that fails do the SGML->XML mangling
